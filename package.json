@@ -1,0 +1,45 @@
+{
+  "name": "@local/files-newest-first",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "description": "DSH Web GUI plugin: sorts the workspace file tree newest first by modification time.",
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "files", "sort", "mtime"],
+  "license": "MIT",
+  "author": "Landau1994",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "test/simulate.mjs",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/simulate.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Euler2023/dsh-files-newest-first.git"
+  },
+  "homepage": "https://github.com/Euler2023/dsh-files-newest-first#readme",
+  "bugs": {
+    "url": "https://github.com/Euler2023/dsh-files-newest-first/issues"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web"
+    }
+  }
+}

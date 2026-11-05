@@ -1,0 +1,4 @@
+- insert:
+    - id: files-newest-first
+      name: '@local/files-newest-first'
+      config: {}

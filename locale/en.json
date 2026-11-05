@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Files: Newest First",
+    "description": "Adds a toggle in the Files tab header that orders the workspace file tree from newest to oldest by modification time."
+  }
+}
