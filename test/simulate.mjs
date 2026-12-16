@@ -25,6 +25,40 @@ const tokens = {
 }
 
 const statCalls = []
+/** directory -> controllable change stream, so tests can deliver a watch event. */
+const changeStreams = new Map()
+function changeStream(directory) {
+  let queue = []
+  let resolveNext = null
+  let closed = false
+  const stream = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false })
+          if (closed) return Promise.resolve({ value: undefined, done: true })
+          return new Promise((resolve) => { resolveNext = resolve })
+        },
+        return() { closed = true; return Promise.resolve({ value: undefined, done: true }) },
+      }
+    },
+    push(value) {
+      if (resolveNext !== null) { const resolve = resolveNext; resolveNext = null; resolve({ value, done: false }) }
+      else queue.push(value)
+    },
+    close() {
+      closed = true
+      if (resolveNext !== null) { const resolve = resolveNext; resolveNext = null; resolve({ value: undefined, done: true }) }
+    },
+    isClosed: () => closed,
+  }
+  changeStreams.set(directory, stream)
+  return stream
+}
+const emitChange = (directory) => {
+  const stream = changeStreams.get(directory)
+  return stream === undefined ? false : (stream.push({ value: { kind: 'change', change: {} }, accept: () => {} }), true)
+}
 const remote = {
   workspaceFiles: {
     stat: (sessionId, path, signal) => {
@@ -34,6 +68,14 @@ const remote = {
       if (version === undefined) return Promise.resolve({ ok: false, error: { code: 'workspace-file/not-regular-file' } })
       return Promise.resolve({ ok: true, value: { absolutePath: path, version } })
     },
+    changes: (sessionId, directory) => changeStream(directory),
+  },
+  $stream(options) {
+    const iterable = options.open(new AbortController().signal)
+    return {
+      [Symbol.asyncIterator]: () => iterable[Symbol.asyncIterator](),
+      dispose: () => { iterable.close(); return Promise.resolve() },
+    }
   },
 }
 
@@ -142,6 +184,21 @@ expect([level.style.display, level.style.flexDirection], ['flex', 'column'], 'bu
 expect([ylevel.style.display, ylevel.style.flexDirection], ['flex', 'column'], 'yinji level is flex column')
 expect(statCalls.length, 3, 'one stat per unique file path, no stat for folders')
 expect(statCalls.every(call => call.sessionId === 'sess-1' && call.signal === true), true, 'stat carries sessionId and a signal')
+expect(Array.from(changeStreams.keys()).sort(), ['/ws'], 'one directory watch per visible level')
+
+// In-place overwrite: the rows do not change at all, only f_c's mtime becomes
+// newest. The directory watch must notice and move its row to the top without
+// any DOM addition.
+tokens['f_c.txt'] = '1:2:3:999:999'
+expect(emitChange('/ws'), true, 'a change event reaches the directory watch')
+await new Promise(resolve => dom.window.setTimeout(resolve, 60))
+expect(orderOf(level), {
+  aaa_dir: 0, zzz_dir: 1, 'f_c.txt': 2, 'f_b.txt': 3, 'f_a.txt': 4, note: 5,
+}, 'built-in tree re-sorts an overwritten file')
+expect(orderOf(ylevel), { aaa_dir: 0, 'f_c.txt': 1, 'f_b.txt': 2, 'f_a.txt': 3 },
+  'yinji tree re-sorts an overwritten file')
 
 dispose()
+await new Promise(resolve => dom.window.setTimeout(resolve, 10))
+expect(Array.from(changeStreams.values()).every(stream => stream.isClosed()), true, 'watches are released on dispose')
 console.log(process.exitCode === undefined ? 'ALL PASS' : 'FAILURES')

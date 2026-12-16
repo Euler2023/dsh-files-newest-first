@@ -19,7 +19,10 @@
  *
  * Reordering uses CSS flex `order` on rows React already rendered, so no DOM
  * node is moved behind React's reconciliation. A document observer re-applies
- * the order whenever a tree appears, refreshes, or expands a level.
+ * the order whenever a tree appears or expands a level, and a directory watch
+ * per visible level re-applies it when a file is overwritten in place: a
+ * regenerated figure keeps its row, so only the changed mtime (not a new DOM
+ * node) says the order is stale.
  */
 window.__ModuleLoader__.load({
   id: '@local/files-newest-first',
@@ -47,6 +50,8 @@ window.__ModuleLoader__.load({
     const mtimes = new Map()
     /** element -> applied signature, so unchanged levels cost nothing. */
     const applied = new WeakMap()
+    /** visible directory -> { stop }, one change watch per expanded level. */
+    const watchers = new Map()
 
     /** mtime (ns) hidden in one freshness token, or -1 when the shape is unknown. */
     function mtimeOfToken(version) {
@@ -54,6 +59,16 @@ window.__ModuleLoader__.load({
       if (parts.length < 5) return -1
       const value = Number(parts[parts.length - 2])
       return Number.isFinite(value) && value > 0 ? value : -1
+    }
+
+    /** The directory a workspace path lives in, `''` when it has no separator. */
+    function directoryOf(path) {
+      const index = path.lastIndexOf('/')
+      if (index < 0) return ''
+      const parent = path.slice(0, index)
+      if (parent === '') return path.slice(0, 1)
+      if (/^[A-Za-z]:$/.test(parent)) return `${parent}/`
+      return parent
     }
 
     /** One absolute path's mtime, cached for a few seconds. */
@@ -70,6 +85,13 @@ window.__ModuleLoader__.load({
         )
       mtimes.set(path, { at: Date.now(), promise })
       return promise
+    }
+
+    /** Drop the cached mtimes of one directory's children. */
+    function invalidateDirectory(directory) {
+      for (const path of Array.from(mtimes.keys())) {
+        if (directoryOf(path) === directory) mtimes.delete(path)
+      }
     }
 
     /** Row facts for one `<li>`, in either tree, or null for a note row. */
@@ -95,12 +117,17 @@ window.__ModuleLoader__.load({
       const others = rows.filter(r => r.row !== null && r.row.kind !== 'directory' && r.row.kind !== 'file')
       if (folders.length === 0 && files.length === 0) return
 
-      // Skip when the level's rows and their current order already match.
-      const key = files.map(f => f.row.path).join('\u0001')
-      const stamp = `${key}#${items.map(li => li.style.order).join(',')}`
-      if (applied.get(level) === stamp) return
-
+      // The times are part of the signature: a file overwritten in place keeps
+      // its row, so a changed mtime is the only thing that says "re-sort".
       const times = await Promise.all(files.map(f => mtimeOf(f.row.path)))
+      const signature = () => [
+        files.map((f, index) => `${f.row.path}\u0002${times[index]}`).join('\u0001'),
+        folders.map(f => f.row.path).join('\u0001'),
+        others.map(f => f.row.path).join('\u0001'),
+        items.map(li => li.style.order).join(','),
+      ].join('\u0003')
+      if (applied.get(level) === signature()) return
+
       const ranked = files.map((file, index) => ({ file, time: times[index] }))
       ranked.sort((left, right) =>
         (right.time - left.time) || left.file.row.path.localeCompare(right.file.row.path))
@@ -114,9 +141,70 @@ window.__ModuleLoader__.load({
       // Flex column keeps the stacked layout while `order` does the sorting.
       level.style.display = 'flex'
       level.style.flexDirection = 'column'
-      // Record the exact orders we just wrote: the next pass computes the same
-      // stamp and skips, while fresh React rows (empty orders) re-apply.
-      applied.set(level, `${key}#${items.map(li => li.style.order).join(',')}`)
+      // Record the exact signature we just applied: the next pass computes the
+      // same one and skips, while fresh rows, new files, or new mtimes re-apply.
+      applied.set(level, signature())
+    }
+
+    /** Stop one directory watch. */
+    function stopWatch(directory) {
+      const watcher = watchers.get(directory)
+      if (watcher === undefined) return
+      watchers.delete(directory)
+      try { watcher.stop() } catch (error) { /* already disposed */ }
+    }
+
+    /** Stop every directory watch (session change, plugin disposal). */
+    function stopWatches() {
+      for (const directory of Array.from(watchers.keys())) stopWatch(directory)
+    }
+
+    /**
+     * Watch one visible directory for entry changes. The file trees already
+     * watch their own levels to refresh their listings; this watch is what lets
+     * the sort hear about an in-place overwrite, whose listing is unchanged.
+     */
+    function startWatch(directory) {
+      if (watchers.has(directory) || remoteFace === null || sessionId === null) return
+      if (typeof remoteFace.$stream !== 'function' || remoteFace.workspaceFiles === undefined) return
+      const remote = remoteFace
+      const id = sessionId
+      let stream
+      try {
+        stream = remote.$stream({
+          name: `files-newest-first directory ${directory}`,
+          open: lifetime => remote.workspaceFiles.changes(id, directory, lifetime),
+          ended: () => new Error(`files-newest-first directory watch ended: ${directory}`),
+        })
+      } catch (error) {
+        return
+      }
+      const watcher = { stop: () => { try { void stream.dispose() } catch (error) { /* already disposed */ } } }
+      watchers.set(directory, watcher)
+      ;(async () => {
+        try {
+          for await (const item of stream) {
+            try { item.accept() } catch (error) { /* generation already superseded */ }
+            if (item !== undefined && item.value !== undefined && item.value.kind === 'change') {
+              invalidateDirectory(directory)
+              schedulePass()
+            }
+          }
+        } catch (error) {
+          // Unsupported watch or a closed generation: fall back to DOM-driven sorting.
+        }
+        if (watchers.get(directory) === watcher) watchers.delete(directory)
+      })()
+    }
+
+    /** Keep exactly one watch per visible directory. */
+    function syncWatches(directories) {
+      for (const directory of Array.from(watchers.keys())) {
+        if (!directories.has(directory)) stopWatch(directory)
+      }
+      for (const directory of directories) {
+        if (directory !== '') startWatch(directory)
+      }
     }
 
     /** One pass over every live tree level. */
@@ -129,9 +217,13 @@ window.__ModuleLoader__.load({
         if (remoteFace === null || sessionId === null) return
         if (!document.querySelector('[data-files-body], [data-dsh-yinji-body]')) return
         const levels = new Set()
+        const directories = new Set()
         for (const row of document.querySelectorAll(ROWS)) {
           if (row.parentElement !== null) levels.add(row.parentElement)
+          const facts = rowOf(row)
+          if (facts !== null && facts.path !== '') directories.add(directoryOf(facts.path))
         }
+        syncWatches(directories)
         await Promise.all(Array.from(levels, level => orderLevel(level)))
       })
     }
@@ -166,9 +258,14 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         sessionId = id
         mtimes.clear()
+        stopWatches()
         ensureObserving()
         schedulePass()
-        return () => { if (sessionId === id) sessionId = null }
+        return () => {
+          if (sessionId !== id) return
+          sessionId = null
+          stopWatches()
+        }
       }, [id])
       return null
     }
@@ -190,6 +287,7 @@ window.__ModuleLoader__.load({
         }
         ensureObserving()
         return () => {
+          stopWatches()
           if (observer !== null) { observer.disconnect(); observer = null }
         }
       },

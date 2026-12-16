@@ -1,6 +1,6 @@
 {
   "name": "@local/files-newest-first",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "DSH Web GUI plugin: sorts the workspace file tree newest first by modification time.",

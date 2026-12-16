@@ -9,7 +9,8 @@ The right-hand **Files** panel can have its tab body replaced by another plugin 
 - recognizes both trees by their stable DOM data attributes — the built-in `ui-sidebar-files` tree (`li[data-files-entry][data-files-path]`) and the yinji tree (`li[data-dsh-yinji-entry][data-dsh-yinji-path]`), never by hashed CSS-module class names;
 - reads each file's modification time from the shared `workspaceFiles.stat` Remote: the local filesystem backend embeds `mtimeNs` in its freshness token (`dev:ino:size:mtimeNs:ctimeNs`), and `fs-sandbox` passes that token through untouched;
 - obtains the session identity from the Session-scoped `conversation.composer.dock` slot's standard `sessionId` prop, so no private service or scraping of the page is involved;
-- applies the order with CSS flex `order` on rows React already rendered (no DOM node is moved behind React's reconciliation), and re-applies it through a document observer whenever a tree appears, refreshes, or expands a level.
+- applies the order with CSS flex `order` on rows React already rendered (no DOM node is moved behind React's reconciliation), and re-applies it through a document observer whenever a tree appears, refreshes, or expands a level;
+- watches every visible directory through `workspaceFiles.changes`, so a file **overwritten in place** (a regenerated figure keeps its row; no DOM node is added) still moves to the top when its mtime changes, with that directory's cached mtimes invalidated immediately.
 
 Folders keep their name order because `workspaceFiles.stat` refuses a directory (`workspace-file/not-regular-file`); files whose stat fails sort last by path.
 
@@ -34,7 +35,7 @@ The package name is `@local/files-newest-first`; it is installed from a local ch
 
 - Always on: there is no toggle, so the tree never needs a header slot. Remove or disable the bundle to restore name order.
 - Sorting applies per expanded directory level, newest first among files; folders stay first in name order.
-- Modification times are cached for a few seconds per path, so a reload right after saving a file may need a second refresh to show the new order.
+- Modification times are cached for a few seconds per path; a directory change event invalidates its entries at once. On a carrier without directory watches the fallback is DOM-driven, so an in-place overwrite may need a refresh (or a newly added row) to re-sort.
 - Verified with a jsdom simulation of both trees (`node test/simulate.mjs`, requires the Harness checkout's `jsdom` dependency) and by live slot inspection; rendering itself depends on the browser page.
 
 ## Files
