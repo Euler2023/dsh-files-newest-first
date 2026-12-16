@@ -185,7 +185,10 @@ window.__ModuleLoader__.load({
         try {
           for await (const item of stream) {
             try { item.accept() } catch (error) { /* generation already superseded */ }
-            if (item !== undefined && item.value !== undefined && item.value.kind === 'change') {
+            // `ready` opens each (re)established generation; changes may have
+            // been missed while the stream was down, so re-stat on it too.
+            const kind = item !== undefined && item.value !== undefined ? item.value.kind : undefined
+            if (kind === 'change' || kind === 'ready') {
               invalidateDirectory(directory)
               schedulePass()
             }

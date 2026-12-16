@@ -55,10 +55,12 @@ function changeStream(directory) {
   changeStreams.set(directory, stream)
   return stream
 }
-const emitChange = (directory) => {
+const emitFrame = (directory, value) => {
   const stream = changeStreams.get(directory)
-  return stream === undefined ? false : (stream.push({ value: { kind: 'change', change: {} }, accept: () => {} }), true)
+  return stream === undefined ? false : (stream.push({ value, accept: () => {} }), true)
 }
+const emitChange = (directory) => emitFrame(directory, { kind: 'change', change: {} })
+const emitReady = (directory) => emitFrame(directory, { kind: 'ready' })
 const remote = {
   workspaceFiles: {
     stat: (sessionId, path, signal) => {
@@ -197,6 +199,17 @@ expect(orderOf(level), {
 }, 'built-in tree re-sorts an overwritten file')
 expect(orderOf(ylevel), { aaa_dir: 0, 'f_c.txt': 1, 'f_b.txt': 2, 'f_a.txt': 3 },
   'yinji tree re-sorts an overwritten file')
+
+// A re-established watch generation emits `ready`; changes missed while the
+// stream was down must still be seen, so `ready` re-checks mtimes as well.
+tokens['f_a.txt'] = '1:2:3:1000:1000'
+expect(emitReady('/ws'), true, 'a ready event reaches the directory watch')
+await new Promise(resolve => dom.window.setTimeout(resolve, 60))
+expect(orderOf(level), {
+  aaa_dir: 0, zzz_dir: 1, 'f_a.txt': 2, 'f_c.txt': 3, 'f_b.txt': 4, note: 5,
+}, 'built-in tree re-sorts after a watch reconnects')
+expect(orderOf(ylevel), { aaa_dir: 0, 'f_a.txt': 1, 'f_c.txt': 2, 'f_b.txt': 3 },
+  'yinji tree re-sorts after a watch reconnects')
 
 dispose()
 await new Promise(resolve => dom.window.setTimeout(resolve, 10))
