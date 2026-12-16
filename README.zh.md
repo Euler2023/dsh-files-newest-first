@@ -12,7 +12,8 @@
 - 修改时间来自共享的 `workspaceFiles.stat` 远程：本地文件后端的 freshness token 内嵌 `mtimeNs`（`dev:ino:size:mtimeNs:ctimeNs`），`fs-sandbox` 原样透传；
 - `sessionId` 取自会话作用域的 `conversation.composer.dock` 槽位标准属性，不碰私有服务、不读页面状态；
 - 排序用 CSS flex `order` 作用于 React 已经渲染的行（不搬动 DOM 节点，不与 React 协调冲突），并由文档级 MutationObserver 在树出现、刷新、展开目录时自动重排；
-- 对每个可见目录挂 `workspaceFiles.changes` 监视：文件**同名覆盖**时（例如重新生成的图，行仍然存在、没有新增 DOM 节点）只要 mtime 变化，就立即失效该目录的 mtime 缓存并重排到顶部。
+- 对每个可见目录挂 `workspaceFiles.changes` 监视：文件**同名覆盖**时（例如重新生成的图，行仍然存在、没有新增 DOM 节点）只要 mtime 变化，就立即失效该目录的 mtime 缓存并重排到顶部；
+- 同时限制开销：变更事件先去抖合并成一次排序，排序不会重叠执行，最多 8 个 stat 请求同时在途，stat 失败时沿用上一次已知的 mtime。这样一次出图不会变成「每个事件 × 每个文件」的请求风暴，传输失败时也不会把整层退化成名称顺序。watch 结束后会自动重开，窗口重新获得焦点或恢复可见时会重新检查可见目录。
 
 `workspaceFiles.stat` 对目录会返回 `workspace-file/not-regular-file`，这正是「文件夹保持名称顺序」的由来；stat 失败的文件按路径排在最后。
 

@@ -159,7 +159,7 @@ const ctx = {
 
 const dispose = registered.exported.apply(ctx)
 for (const { component } of slotComponents) component({ sessionId: 'sess-1' })
-await new Promise(resolve => dom.window.setTimeout(resolve, 60))
+await new Promise(resolve => dom.window.setTimeout(resolve, 420))
 
 const orderOf = (ul) => Object.fromEntries(Array.from(ul.children).map(li => [li.textContent, Number(li.style.order)]))
 const stable = (value) => (value !== null && typeof value === 'object'
@@ -193,7 +193,7 @@ expect(Array.from(changeStreams.keys()).sort(), ['/ws'], 'one directory watch pe
 // any DOM addition.
 tokens['f_c.txt'] = '1:2:3:999:999'
 expect(emitChange('/ws'), true, 'a change event reaches the directory watch')
-await new Promise(resolve => dom.window.setTimeout(resolve, 60))
+await new Promise(resolve => dom.window.setTimeout(resolve, 420))
 expect(orderOf(level), {
   aaa_dir: 0, zzz_dir: 1, 'f_c.txt': 2, 'f_b.txt': 3, 'f_a.txt': 4, note: 5,
 }, 'built-in tree re-sorts an overwritten file')
@@ -204,12 +204,22 @@ expect(orderOf(ylevel), { aaa_dir: 0, 'f_c.txt': 1, 'f_b.txt': 2, 'f_a.txt': 3 }
 // stream was down must still be seen, so `ready` re-checks mtimes as well.
 tokens['f_a.txt'] = '1:2:3:1000:1000'
 expect(emitReady('/ws'), true, 'a ready event reaches the directory watch')
-await new Promise(resolve => dom.window.setTimeout(resolve, 60))
+await new Promise(resolve => dom.window.setTimeout(resolve, 420))
 expect(orderOf(level), {
   aaa_dir: 0, zzz_dir: 1, 'f_a.txt': 2, 'f_c.txt': 3, 'f_b.txt': 4, note: 5,
 }, 'built-in tree re-sorts after a watch reconnects')
 expect(orderOf(ylevel), { aaa_dir: 0, 'f_a.txt': 1, 'f_c.txt': 2, 'f_b.txt': 3 },
   'yinji tree re-sorts after a watch reconnects')
+
+// A burst of writes must coalesce into one pass with one stat per file, not
+// one full pass per event (otherwise a figure script floods the HTTP carrier).
+const statsBeforeBurst = statCalls.length
+tokens['f_b.txt'] = '1:2:3:1100:1100'
+for (let index = 0; index < 20; index += 1) emitChange('/ws')
+await new Promise(resolve => dom.window.setTimeout(resolve, 500))
+expect(orderOf(ylevel), { aaa_dir: 0, 'f_b.txt': 1, 'f_a.txt': 2, 'f_c.txt': 3 },
+  'a burst still ends with the newest file on top')
+expect(statCalls.length - statsBeforeBurst, 3, 'a burst of change events stats each file once')
 
 dispose()
 await new Promise(resolve => dom.window.setTimeout(resolve, 10))

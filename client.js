@@ -23,6 +23,12 @@
  * per visible level re-applies it when a file is overwritten in place: a
  * regenerated figure keeps its row, so only the changed mtime (not a new DOM
  * node) says the order is stale.
+ *
+ * Every stat is one HTTP POST, so the work is kept bounded: change events are
+ * debounced and coalesced, passes never overlap, at most a few stats are in
+ * flight, and a failed stat keeps the last known time instead of collapsing the
+ * level to name order. A listing refresh that fails at the transport layer must
+ * not turn into a request storm.
  */
 window.__ModuleLoader__.load({
   id: '@local/files-newest-first',
@@ -43,15 +49,30 @@ window.__ModuleLoader__.load({
      */
     const ROWS = '[data-files-body] li[data-files-entry], [data-dsh-yinji-body] li[data-dsh-yinji-entry]'
 
+    /** A burst of writes (one figure script saves jpg + pdf many times) makes one pass. */
+    const PASS_DEBOUNCE_MS = 200
+    /** How long one path's stat result, good or failed, is reused. */
+    const MTIME_TTL_MS = 4000
+    /** Stat requests in flight at once; a 1500-file level would otherwise be 1500 POSTs. */
+    const STAT_CONCURRENCY = 8
+    /** Delay before retrying a pass that could not stat every file. */
+    const RETRY_MS = 3000
+    /** Delay before reopening a directory watch whose stream ended. */
+    const WATCH_RETRY_MS = 2000
+
     /** Live wiring, replaced from the slot-mounted component. */
     let remoteFace = null
     let sessionId = null
     /** path -> { at, promise } mtime cache. */
     const mtimes = new Map()
+    /** path -> last known mtime (ns), kept when a later stat fails. */
+    const known = new Map()
     /** element -> applied signature, so unchanged levels cost nothing. */
     const applied = new WeakMap()
     /** visible directory -> { stop }, one change watch per expanded level. */
     const watchers = new Map()
+    /** Directories a watch event invalidated; applied at the next pass. */
+    const pendingDirs = new Set()
 
     /** mtime (ns) hidden in one freshness token, or -1 when the shape is unknown. */
     function mtimeOfToken(version) {
@@ -71,23 +92,53 @@ window.__ModuleLoader__.load({
       return parent
     }
 
+    // --- bounded stat fan-out ------------------------------------------------
+    let statActive = 0
+    const statQueue = []
+
+    function pumpStats() {
+      while (statActive < STAT_CONCURRENCY && statQueue.length > 0) {
+        const run = statQueue.shift()
+        statActive += 1
+        run().then(
+          () => { statActive -= 1; pumpStats() },
+          () => { statActive -= 1; pumpStats() },
+        )
+      }
+    }
+
+    /** Run one stat task, letting at most {@link STAT_CONCURRENCY} run at once. */
+    function limitedStat(task) {
+      return new Promise((resolve, reject) => {
+        statQueue.push(() => Promise.resolve().then(task).then(resolve, reject))
+        pumpStats()
+      })
+    }
+
     /** One absolute path's mtime, cached for a few seconds. */
     function mtimeOf(path) {
       if (remoteFace === null || sessionId === null) return Promise.resolve(-1)
       const hit = mtimes.get(path)
-      if (hit !== undefined && Date.now() - hit.at < 4000) return hit.promise
+      if (hit !== undefined && Date.now() - hit.at < MTIME_TTL_MS) return hit.promise
+      const remote = remoteFace
+      const id = sessionId
       const controller = new AbortController()
-      const promise = Promise.resolve()
-        .then(() => remoteFace.workspaceFiles.stat(sessionId, path, controller.signal))
-        .then(
-          (result) => (result !== undefined && result.ok === true ? mtimeOfToken(result.value.version) : -1),
-          () => -1,
-        )
+      const promise = limitedStat(() => remote.workspaceFiles.stat(id, path, controller.signal)).then(
+        (result) => {
+          const value = result !== undefined && result.ok === true ? mtimeOfToken(result.value.version) : -1
+          if (value > 0) {
+            known.set(path, value)
+            return value
+          }
+          return known.get(path) ?? -1
+        },
+        () => known.get(path) ?? -1,
+      )
       mtimes.set(path, { at: Date.now(), promise })
       return promise
     }
 
-    /** Drop the cached mtimes of one directory's children. */
+    /** Drop the cached mtimes of one directory's children (known values stay as fallback). */
     function invalidateDirectory(directory) {
       for (const path of Array.from(mtimes.keys())) {
         if (directoryOf(path) === directory) mtimes.delete(path)
@@ -108,6 +159,7 @@ window.__ModuleLoader__.load({
     /**
      * Reorder one level list: folders first, then files newest -> oldest.
      * @param level - the `<ul>` owning one directory's rows.
+     * @returns true when some file's time is still unknown.
      */
     async function orderLevel(level) {
       const items = Array.from(level.children)
@@ -115,7 +167,7 @@ window.__ModuleLoader__.load({
       const folders = rows.filter(r => r.row !== null && r.row.kind === 'directory')
       const files = rows.filter(r => r.row !== null && r.row.kind === 'file')
       const others = rows.filter(r => r.row !== null && r.row.kind !== 'directory' && r.row.kind !== 'file')
-      if (folders.length === 0 && files.length === 0) return
+      if (folders.length === 0 && files.length === 0) return false
 
       // The times are part of the signature: a file overwritten in place keeps
       // its row, so a changed mtime is the only thing that says "re-sort".
@@ -126,7 +178,7 @@ window.__ModuleLoader__.load({
         others.map(f => f.row.path).join('\u0001'),
         items.map(li => li.style.order).join(','),
       ].join('\u0003')
-      if (applied.get(level) === signature()) return
+      if (applied.get(level) === signature()) return times.some(time => time <= 0)
 
       const ranked = files.map((file, index) => ({ file, time: times[index] }))
       ranked.sort((left, right) =>
@@ -144,6 +196,7 @@ window.__ModuleLoader__.load({
       // Record the exact signature we just applied: the next pass computes the
       // same one and skips, while fresh rows, new files, or new mtimes re-apply.
       applied.set(level, signature())
+      return times.some(time => time <= 0)
     }
 
     /** Stop one directory watch. */
@@ -163,38 +216,57 @@ window.__ModuleLoader__.load({
      * Watch one visible directory for entry changes. The file trees already
      * watch their own levels to refresh their listings; this watch is what lets
      * the sort hear about an in-place overwrite, whose listing is unchanged.
+     * The stream is reopened when it ends so a lost generation cannot silently
+     * freeze the order.
      */
     function startWatch(directory) {
       if (watchers.has(directory) || remoteFace === null || sessionId === null) return
       if (typeof remoteFace.$stream !== 'function' || remoteFace.workspaceFiles === undefined) return
       const remote = remoteFace
       const id = sessionId
-      let stream
-      try {
-        stream = remote.$stream({
-          name: `files-newest-first directory ${directory}`,
-          open: lifetime => remote.workspaceFiles.changes(id, directory, lifetime),
-          ended: () => new Error(`files-newest-first directory watch ended: ${directory}`),
-        })
-      } catch (error) {
-        return
+      const watcher = {
+        stopped: false,
+        current: null,
+        stop() {
+          watcher.stopped = true
+          const stream = watcher.current
+          watcher.current = null
+          try { if (stream !== null) void stream.dispose() } catch (error) { /* already disposed */ }
+        },
       }
-      const watcher = { stop: () => { try { void stream.dispose() } catch (error) { /* already disposed */ } } }
       watchers.set(directory, watcher)
       ;(async () => {
-        try {
-          for await (const item of stream) {
-            try { item.accept() } catch (error) { /* generation already superseded */ }
-            // `ready` opens each (re)established generation; changes may have
-            // been missed while the stream was down, so re-stat on it too.
-            const kind = item !== undefined && item.value !== undefined ? item.value.kind : undefined
-            if (kind === 'change' || kind === 'ready') {
-              invalidateDirectory(directory)
-              schedulePass()
-            }
+        while (!watcher.stopped && watchers.get(directory) === watcher) {
+          let stream
+          try {
+            stream = remote.$stream({
+              name: `files-newest-first directory ${directory}`,
+              open: lifetime => remote.workspaceFiles.changes(id, directory, lifetime),
+              ended: () => new Error(`files-newest-first directory watch ended: ${directory}`),
+            })
+          } catch (error) {
+            break
           }
-        } catch (error) {
-          // Unsupported watch or a closed generation: fall back to DOM-driven sorting.
+          watcher.current = stream
+          try {
+            for await (const item of stream) {
+              try { item.accept() } catch (error) { /* generation already superseded */ }
+              // `ready` opens each (re)established generation; changes may have
+              // been missed while the stream was down, so re-stat on it too.
+              const kind = item !== undefined && item.value !== undefined ? item.value.kind : undefined
+              if (kind === 'change' || kind === 'ready') {
+                pendingDirs.add(directory)
+                schedulePass()
+              }
+            }
+          } catch (error) {
+            // A closed generation or an unsupported watch: re-check and reopen below.
+          }
+          if (watcher.stopped || watchers.get(directory) !== watcher) break
+          watcher.current = null
+          pendingDirs.add(directory)
+          schedulePass()
+          await new Promise((resolve) => { setTimeout(resolve, WATCH_RETRY_MS) })
         }
         if (watchers.get(directory) === watcher) watchers.delete(directory)
       })()
@@ -210,14 +282,31 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // --- one debounced, serialized pass over the live levels ------------------
+    let passTimer = null
+    let retryTimer = null
+    let passRunning = false
+    let passAgain = false
+
+    /** Ask for a pass; bursts of change events collapse into one. */
+    function schedulePass(delay = PASS_DEBOUNCE_MS) {
+      if (passTimer !== null) clearTimeout(passTimer)
+      passTimer = setTimeout(() => { passTimer = null; void runPass() }, delay)
+    }
+
+    /** Retry once after a pass that could not stat every file. */
+    function scheduleRetry() {
+      if (retryTimer !== null) return
+      retryTimer = setTimeout(() => { retryTimer = null; schedulePass(0) }, RETRY_MS)
+    }
+
     /** One pass over every live tree level. */
-    let passScheduled = false
-    function schedulePass() {
-      if (passScheduled) return
-      passScheduled = true
-      Promise.resolve().then(async () => {
-        passScheduled = false
-        if (remoteFace === null || sessionId === null) return
+    async function runPass() {
+      if (remoteFace === null || sessionId === null) return
+      if (passRunning) { passAgain = true; return }
+      passRunning = true
+      let unknown = false
+      try {
         if (!document.querySelector('[data-files-body], [data-dsh-yinji-body]')) return
         const levels = new Set()
         const directories = new Set()
@@ -227,8 +316,27 @@ window.__ModuleLoader__.load({
           if (facts !== null && facts.path !== '') directories.add(directoryOf(facts.path))
         }
         syncWatches(directories)
-        await Promise.all(Array.from(levels, level => orderLevel(level)))
-      })
+        for (const directory of pendingDirs) invalidateDirectory(directory)
+        pendingDirs.clear()
+        const results = await Promise.all(Array.from(levels, level => orderLevel(level)))
+        unknown = results.some(Boolean)
+      } finally {
+        passRunning = false
+        if (unknown) scheduleRetry()
+        if (passAgain) { passAgain = false; schedulePass(100) }
+      }
+    }
+
+    /** Re-check every visible directory (window focus, visibility). */
+    function recheckVisible() {
+      const directories = new Set()
+      for (const row of document.querySelectorAll(ROWS)) {
+        const facts = rowOf(row)
+        if (facts !== null && facts.path !== '') directories.add(directoryOf(facts.path))
+      }
+      if (directories.size === 0) return
+      for (const directory of directories) pendingDirs.add(directory)
+      schedulePass()
     }
 
     /** Start the document observer once; idempotent. */
@@ -261,12 +369,17 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         sessionId = id
         mtimes.clear()
+        known.clear()
+        pendingDirs.clear()
         stopWatches()
         ensureObserving()
         schedulePass()
         return () => {
           if (sessionId !== id) return
           sessionId = null
+          mtimes.clear()
+          known.clear()
+          pendingDirs.clear()
           stopWatches()
         }
       }, [id])
@@ -288,8 +401,16 @@ window.__ModuleLoader__.load({
             console.error(`[files-newest-first] could not register on ${slot}`, error)
           }
         }
+        const wake = () => { if (document.visibilityState !== 'hidden') recheckVisible() }
+        window.addEventListener('focus', wake)
+        document.addEventListener('visibilitychange', wake)
         ensureObserving()
         return () => {
+          window.removeEventListener('focus', wake)
+          document.removeEventListener('visibilitychange', wake)
+          if (passTimer !== null) { clearTimeout(passTimer); passTimer = null }
+          if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null }
+          pendingDirs.clear()
           stopWatches()
           if (observer !== null) { observer.disconnect(); observer = null }
         }

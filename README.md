@@ -10,7 +10,8 @@ The right-hand **Files** panel can have its tab body replaced by another plugin 
 - reads each file's modification time from the shared `workspaceFiles.stat` Remote: the local filesystem backend embeds `mtimeNs` in its freshness token (`dev:ino:size:mtimeNs:ctimeNs`), and `fs-sandbox` passes that token through untouched;
 - obtains the session identity from the Session-scoped `conversation.composer.dock` slot's standard `sessionId` prop, so no private service or scraping of the page is involved;
 - applies the order with CSS flex `order` on rows React already rendered (no DOM node is moved behind React's reconciliation), and re-applies it through a document observer whenever a tree appears, refreshes, or expands a level;
-- watches every visible directory through `workspaceFiles.changes`, so a file **overwritten in place** (a regenerated figure keeps its row; no DOM node is added) still moves to the top when its mtime changes, with that directory's cached mtimes invalidated immediately.
+- watches every visible directory through `workspaceFiles.changes`, so a file **overwritten in place** (a regenerated figure keeps its row; no DOM node is added) still moves to the top when its mtime changes, with that directory's cached mtimes invalidated immediately;
+- keeps that work bounded: change events are debounced and coalesced into one pass, passes never overlap, at most 8 stat requests are in flight, and a failed stat keeps the last known mtime. A burst of figure writes therefore does not flood the HTTP carrier with one request per file per event, and a transport failure does not collapse the level to name order. Watches are reopened after they end, and a window focus/visibility change re-checks the visible directories.
 
 Folders keep their name order because `workspaceFiles.stat` refuses a directory (`workspace-file/not-regular-file`); files whose stat fails sort last by path.
 
