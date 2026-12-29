@@ -63,14 +63,15 @@ const emitChange = (directory) => emitFrame(directory, { kind: 'change', change:
 const emitReady = (directory) => emitFrame(directory, { kind: 'ready' })
 const remote = {
   workspaceFiles: {
-    stat: (sessionId, path, signal) => {
-      statCalls.push({ sessionId, path, signal: signal !== undefined })
+    stat: (sessionId, location, signal) => {
+      const path = location.path
+      statCalls.push({ sessionId, path, location, signal: signal !== undefined })
       const name = path.slice(path.lastIndexOf('/') + 1)
       const version = tokens[name]
       if (version === undefined) return Promise.resolve({ ok: false, error: { code: 'workspace-file/not-regular-file' } })
       return Promise.resolve({ ok: true, value: { absolutePath: path, version } })
     },
-    changes: (sessionId, directory) => changeStream(directory),
+    changes: (sessionId, location) => changeStream(location.path),
   },
   $stream(options) {
     const iterable = options.open(new AbortController().signal)
@@ -186,6 +187,7 @@ expect([level.style.display, level.style.flexDirection], ['flex', 'column'], 'bu
 expect([ylevel.style.display, ylevel.style.flexDirection], ['flex', 'column'], 'yinji level is flex column')
 expect(statCalls.length, 3, 'one stat per unique file path, no stat for folders')
 expect(statCalls.every(call => call.sessionId === 'sess-1' && call.signal === true), true, 'stat carries sessionId and a signal')
+expect(statCalls.every(call => call.location && call.location.path === call.path), true, 'stat carries a WorkspaceLocation')
 expect(Array.from(changeStreams.keys()).sort(), ['/ws'], 'one directory watch per visible level')
 
 // In-place overwrite: the rows do not change at all, only f_c's mtime becomes

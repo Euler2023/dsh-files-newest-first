@@ -123,7 +123,7 @@ window.__ModuleLoader__.load({
       const remote = remoteFace
       const id = sessionId
       const controller = new AbortController()
-      const promise = limitedStat(() => remote.workspaceFiles.stat(id, path, controller.signal)).then(
+      const promise = limitedStat(() => remote.workspaceFiles.stat(id, { path }, controller.signal)).then(
         (result) => {
           const value = result !== undefined && result.ok === true ? mtimeOfToken(result.value.version) : -1
           if (value > 0) {
@@ -241,7 +241,7 @@ window.__ModuleLoader__.load({
           try {
             stream = remote.$stream({
               name: `files-newest-first directory ${directory}`,
-              open: lifetime => remote.workspaceFiles.changes(id, directory, lifetime),
+              open: lifetime => remote.workspaceFiles.changes(id, { path: directory }, lifetime),
               ended: () => new Error(`files-newest-first directory watch ended: ${directory}`),
             })
           } catch (error) {
